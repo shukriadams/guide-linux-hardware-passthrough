@@ -2,7 +2,8 @@
 
 WORK IN PROGRESS
 
-This guides explains how to provision a Linux host machine with one or more Windows guests using hardware passthrough. Hardware passthrough with disks allows you to transplant
+This guides explains how to setup a Linux machine to host one or more Windows guests using hardware passthrough. Passthrough gives the guest systems direct access 
+to hardware via the motherboard, providing better performance than were they to    Hardware passthrough with disks allows you to transplant
 an existing bootable Windows or Linux disk into your host system and run it as a guest. These disks can be removed and run independently again, or even set to be the primary 
 boot disk on your host system via the BIOS. This gives you a great deal of flexibility for experimenting with virtualization and system consolidation without overcommitting.
 
@@ -16,95 +17,149 @@ This guide assumes you're running Ubuntu 20.04 as your host system. You will lik
 
 ## Hardware
 
-Hardware passthrough requires that you have IOMMU supported and enabled on your motherboard. You will likely have to manually enable this in your BIOS.
+There are some mandatory requirements and caveats. This is 
 
-## Install IOMMU
+1 - You need a motherboard that supports IOMMU (most modern motherboards do), and has this enabled. 
+2 - You need two dedicated GPUs. The GPU in your main system slot will always go to the host, and remaining can go to guests. Do not attempt this with integrated GPUs.
+3 - The way your motherboard groups devices will determine if this works or not. Devices are grouped by IOMMU group, and all devices in a group must be passed through to the guest. Grouping is based on PCI slot. If you're unlucky and a given PCI slot shares an IOMMU group with a device the host needs, you will need to move the guest GPU to another PCI slot. Just because you have X number of PCI slots on a motherboard, doesn't mean you'll be able to use X-1 for guests.
 
-On your host system install the following apps
+## IOMMU Setup
+
+On your host system install all required apps with
 
     sudo apt install qemu-kvm qemu-utils libvirt-daemon-system libvirt-clients bridge-utils virt-manager ovmf -y
 
-To pass through a GPU, get its device id
+To pass through a GPU, you need to tell the host OS to not bind that device, so it's available to be bound to the guest. Bind ignores are done by device ID. To get the ID of the GPU you want to use for your guest use
 
     sudo lspci -nnk
 
-look for `VGA`, find all ids associated with it, egs `[10de:1b06]`. There will normally be multiple.
+This returns every device in your system. Look for `VGA` and the model of the intended GPU. Modern GPUs have both video and audio devices, you shouldd get IDs for both. IDs are represented like `[10de:1b06]`, the text between the brackets is what you're looking for. Video and audio devices also run in sequence with each other. 
+    41:00
 
-modify grub 
+You can make listing a bit easier by filtering by GPU chipset manufacturer, f.ex
+
+    sudo lspci -nnk | grep NVIDIA
+
+or 
+
+    sudo lspci -nnk | grep AMD
+
+
+Once you have the video and audio device IDs modify your grub with
 
     sudo nano /etc/default/grub
 
-set content to look like, replace the pci.ids list with those from your gpu. force gfxmode to lower resolution as on high res displays grub iteself can be extremely slow 
+The grub loads Linux, you can edit it to pass cofig to Linux before it starts. Look for the grub config line that starts with
+
+    GRUB_CMDLINE_LINUX_DEFAULT=
+
+On AMD systems edit it to look like
+
+    GRUB_CMDLINE_LINUX_DEFAULT="quiet splash iommu=1 amd_iommu=on vfio_pci.ids=10de:128b,10de:0e0f vfio_iommu_type1.allow_unsafe_interrupts=1"
+
+On Intel you should have
+
+    GRUB_CMDLINE_LINUX_DEFAULT="quiet splash iommu=1 intel_iommu=on vfio_pci.ids=10de:128b,10de:0e0f vfio_iommu_type1.allow_unsafe_interrupts=1"
+
+Replace the comma-separated IDs in
+
+    vfio_pci.ids=10de:128b,10de:0e0f
+
+with the IDs you got for your GPU's video and audio devices.
+
+If your grub is extremely slow to edit, you might be running in too high a resolution, you can force grub to a lower res by adding the optional line
 
     GRUB_GFXMODE=1280x1024x32,auto
-    GRUB_CMDLINE_LINUX_DEFAULT="quiet splash iommu=1 amd_iommu=on vfio_pci.ids=10de:128b,10de:0e0f vfio_iommu_type1.allow_unsafe_interrupts=1"
-    GRUB_CMDLINE_LINUX=""
 
-rebuild 
+Save andd exit. Rebuild grub with
 
     sudo update-grub
 
-reboot system.
-
-Confirm IOMMU is working with 
+Then reboot your system. Once your system is up again confirm that IOMMU is working with 
 
     dmesg | grep AMD-Vi
 
-which should report a bunch of IOMMU things.
-
-Confirm that the device has been successfully assigned to vfio with 
+which should report a bunch of IOMMU things. Confirm that the device has been successfully assigned to vfio with 
 
     sudo lspci -nnk
     
-this should list the `kernel driver` in use for that device as `vcio-pci`.
-
-Ensure that the device you are passing through is in its own iommu group
+this should list the `kernel driver` in use for that device as `vcio-pci`. Also ensure that the device you are passing through is in its own iommu group
 
     find /sys/kernel/iommu_groups/ -type l
 
-If there are other devices in that group, move the devices to another PCI slot, or assign them to vfio as well. If you can't, your motherboard unfortunately can't be used for this.
+This list devices by their [FIRST] ID, set realmlist  192.168.1.222
 
-- open virt manager 
-- create vm
+If there are other devices in that group, move the devices to another PCI slot, or assign them to vfio as well. If you can't, your motherboard unfortunately won't support passthrough and you'll need to try on another motherboard. If you made it this far without any problems, you have completed the hardware setup part of this exercise.
+
+## Guest setup
+
+My preferred method for setting up guest Windows is to instatll them natively on a disk, and once installed, transplant that disk to the linux host. This avoids all the inherant mess that comes with bootloaders, dual booting etc. 
+- Install your Windows ISO to a bootable USB key using Rufus etc
+- Remove ALL disks from a machine, except the one you want to install Windows on, set your USB key to be the boot device.
+- boot from USB, install normally, let windows think it's the only OS on the machine. 
+- Reconnect all linux disks to machine and set your linux master disk to be the primary boot device via your system bios.
+
+Back in Ubuntu
+
+- Open Virtual Machine Manager (virtman) on your ubuntu desktop
+- create vm ("New virtual machine" in "file" menu".
 - Select "import existing disk image" under the sources for operating system
-- for storage, point to the ENTIRE disk to pass through, ex `/dev/sdb`. It's far better to use a fixed id that never changes though, such as `/dev/disk/by-id/<your-disk-id-here>`
-  You can get the fixed disk id by querying its device name
-
-        udevadm info /dev/sda
+- for storage, point to the ENTIRE disk to pass through, ex `/dev/sdb`. 
 
   Find your devices with 
         
         lsblk
 
-- choose Windows 10 as OS (check allow end-of-life OSes)
-- ensure that Customize before install is checked
-- chipset must be q35
-- firmware must be uefi, likely OVMF_CODE.fd
+  It's far better to use a fixed id that never changes though, such as `/dev/disk/by-id/<your-disk-id-here>`. You can get the fixed disk id by querying its device name
 
-Under CPUs uncheck "copy host CPU config" and in the textbox/dropdown that becomes available type in "host-passthrough". Entering the correct.
+        udevadm info /dev/sda
+
+  this will normally return two id's per device, either of them is good, one of them normally includes the device manufacturers name, i prefer this as its easier to physicall identify later
+
+- choose Windows 10 as OS (check allow end-of-life OSes).
+- Allocate some memory and cpus, these can always be changed later so they're not important.
+- Give your machine a name (can aslo be changed later), ensure that Customize before install is checked, network selection will be done later. click "finish".
+
+under machine details under "hypervisor details"
+- chipset must be q35
+- firmware must be uefi, OVMF_CODE.fd
+
+Under CPUs 
+
+Set "current allocation" to the number of threads the guest will have. To give it 8 cores, set this to 16.
+
+uncheck "copy host CPU config" and in the "Model" textbox/dropdown that becomes available type in "host-passthrough". This option is not available in the list, you have to type it in yourself.
+
 Select "Manually set CPU topology" and configure how many cores/threads you want to pass though. This can be a bit tricky, the logical host cpus field at the top 
 of the CPU config list is actually threads from the host.
 
-Sockets is normally 1.
+Sockets is 1.
 Cores is the nr of cores that will appear in the guest, and is normally half the nr of threads passed in from host.
 Threads is the number of threads per core, and is normally 2. So guest cores x guest threads = nr of logical host cpus.
 
+If you get this section wrong, your guest will default to running a single thread. Windows can still work like this, it will just lock up every few seconds, and in the guess system's 
+Task manager you'll notice that it can't display more than a single core.
+
 To pass through GPUs and USB devices, click
 
-"add hardware", for GPUs/audio click "pci host device", the GPU you blocked in GRUB should be available here as both a video and audio device.
+"add hardware", for GPUs/audio click "pci host device", the GPU you blocked in GRUB should be available here as both a video and audio device, add BOTH, one at a time.
 
 USB devices should appear under "USB host devices" and should be plug-and-play, both from host and to guest. That is to say, you can allocate them to the guest
 after starting it. 
 
-Start your PC and confirm that it loads. You should see your Nvidia GPU passed through, and if you look for it under device maanger, it will still list "error 43", 
+When done, Click the "begin installation" button at the top of the dialog, this will create your VM, and takes a few seconds only.
+
+Your VM should boot automatically, and you'll find yourself back in the Windows machine your installed on the disk you passed through.  You should see your Nvidia GPU passed through, and if you look for it under device maanger, it will still list "error 43", 
 just install modern drivers and it should appear as a functional device.
+
+## Changing primary video device.
 
 To use the GPU as your primary device, shut down your guest and under its hardware config, edit "Video QXL" and under model set  
 
 ## How to get into VM?
 
 Figuring out how to get into a guest can be a bit tricky.
-Use RDP. Don't know about looking glass yet.
+Use RDP. I don't use LookingGlass as the project does not prebuild Linux binaries for the guest system, I refuse to bloat my host with SDKs and build tools required for this.
 
 ## Networking
 
@@ -171,7 +226,12 @@ You should now see `br0` as a network option on your VM's nic - point to that. W
 Sometimes you need to remove a device and start again, try
 
     sudo nmcli connection delete <guid>
-    
+
+## Creature comforts
+
+It's often useful to start a guest VM automatically when the host machine starts. To do this, go into your guest details, and under "boot options" check autostart.
+You can pass in multiple disks to a guest. Once again, all these disks can be reused in a native Windows machine should you decide to go back to Windows as your primary boot OS.
+
 ## Experience
 
 I have run the above setup at work for a month, and here are my takeaways from it.
